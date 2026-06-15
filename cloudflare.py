@@ -33,12 +33,20 @@ class CloudflareTunnel:
         raise RuntimeError("failed to parse tunnel URL from cloudflared output")
 
     async def stop(self):
-        if self.process:
+        if self.process is None:
+            return
+        try:
             self.process.terminate()
             try:
                 await asyncio.wait_for(self.process.wait(), timeout=5)
             except asyncio.TimeoutError:
-                self.process.kill()
-                await self.process.wait()
+                try:
+                    self.process.kill()
+                    await self.process.wait()
+                except ProcessLookupError:
+                    pass
+        except ProcessLookupError:
+            pass
+        finally:
             self.process = None
             self.url = None

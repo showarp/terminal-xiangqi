@@ -108,11 +108,24 @@ async def run_ui_loop(ui, game, side, send_move_callback, state):
     loop = asyncio.get_running_loop()
     ui_input_queue = asyncio.Queue()
 
+    # 禁用鼠标事件，避免滚轮等产生 ESC 序列干扰输入
+    try:
+        curses.mousemask(0)
+    except curses.error:
+        pass
+
     def input_thread():
         while state["running"]:
             try:
                 key = ui.stdscr.getch()
-                loop.call_soon_threadsafe(ui_input_queue.put_nowait, key)
+                # 忽略鼠标滚轮/未知 ESC 序列，只传递已知按键
+                if key in (curses.KEY_UP, curses.KEY_DOWN, curses.KEY_LEFT, curses.KEY_RIGHT,
+                           curses.KEY_ENTER, 10, 13, 27, ord("q")):
+                    loop.call_soon_threadsafe(ui_input_queue.put_nowait, key)
+                elif 0 <= key <= 255:
+                    # 普通 ASCII 字符（如 q、回车）
+                    loop.call_soon_threadsafe(ui_input_queue.put_nowait, key)
+                # 其他 keycode（鼠标滚轮等）直接忽略
             except Exception:
                 break
 
@@ -139,7 +152,7 @@ async def run_ui_loop(ui, game, side, send_move_callback, state):
             ui.move_cursor(0, 1, game.board)
         elif key == 27 or key == ord("q"):
             break
-        elif key == ord("\n") or key == curses.KEY_ENTER:
+        elif key == ord("\n") or key == curses.KEY_ENTER or key == 10 or key == 13:
             cr, cc = ui.cursor
             if ui.selected is None:
                 piece = game.board.piece_at(cr, cc)
