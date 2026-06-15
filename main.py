@@ -136,7 +136,10 @@ async def run_ui_loop(ui, game, side, send_move_callback, state):
         try:
             key = ui_input_queue.get_nowait()
         except asyncio.QueueEmpty:
-            await asyncio.sleep(0.05)
+            try:
+                await asyncio.sleep(0.05)
+            except asyncio.CancelledError:
+                break
             if state["disconnected"]:
                 ui.popup("对方已断开连接", wait_key=True)
                 state["disconnected"] = False
@@ -228,10 +231,13 @@ def main_curses(stdscr):
             return
 
     ui = UI(stdscr)
-    if mode == "host":
-        asyncio.run(host_game(ui))
-    else:
-        asyncio.run(join_game(ui, url))
+    try:
+        if mode == "host":
+            asyncio.run(host_game(ui))
+        else:
+            asyncio.run(join_game(ui, url))
+    except KeyboardInterrupt:
+        pass
 
 
 def main():
