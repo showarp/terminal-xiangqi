@@ -2,12 +2,16 @@ import asyncio
 import curses
 import threading
 import socket
+import logging
 
 from game import Game
 from network import GameServer, GameClient
 from cloudflare import CloudflareTunnel
 from ui import UI
-from protocol import sync_message
+
+# 抑制 websockets/cloudflared 的内部异常刷屏
+logging.getLogger("websockets").setLevel(logging.CRITICAL)
+logging.getLogger("asyncio").setLevel(logging.CRITICAL)
 
 
 PORT = 8765
@@ -30,6 +34,18 @@ async def host_game(ui):
     await server.start()
     ui.log("INFO local websocket server started")
 
+    # 自检：确认本地 Server 真的在监听
+    import socket
+    s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    try:
+        s.settimeout(2)
+        s.connect(("127.0.0.1", PORT))
+        s.close()
+        ui.log(f"INFO local port {PORT} is listening")
+    except Exception as e:
+        s.close()
+        ui.log(f"WARN local port {PORT} not reachable: {e}")
+
     tunnel = CloudflareTunnel(PORT)
     public_url = None
     try:
@@ -40,42 +56,169 @@ async def host_game(ui):
 
     local_url = f"ws://{get_local_ip()}:{PORT}"
     ui.log(f"INFO local url={local_url}")
-    ui.log("INFO waiting for opponent...")
 
-    state = {"running": True, "disconnected": False}
+    state = {
+        "running": True,
+        "disconnected": False,
+        "opponent_connected": False,
+        "local_ready": False,
+        "opponent_ready": False,
+        "started": False,
+    }
+
+    def on_server_connect(side):
+        if side == "b":
+            state["opponent_connected"] = True
+            ui.log("INFO opponent joined, press R when ready")
+
+    def on_server_disconnect(side):
+        state["disconnected"] = True
+        if side == "b":
+            state["opponent_connected"] = False
+            state["opponent_ready"] = False
+            state["started"] = False
+
+    server.on_connect = on_server_connect
+    server.on_disconnect = on_server_disconnect
+
+    client = GameClient(f"ws://127.0.0.1:{PORT}", side="r")
+    received_sync = False
+
+    def on_sync(fen, turn, status, undo_counts):
+        nonlocal received_sync
+        if fen:
+            received_sync = True
+            game.sync_from_fen(fen, undo_counts)
+
+    def on_start():
+        state["started"] = True
+        ui.log("INFO both ready, game started")
 
     def on_disconnect():
         state["disconnected"] = True
 
-    server.on_disconnect = on_disconnect
+    def on_chat(text, from_side):
+        label = "红方" if from_side == "r" else "黑方"
+        ui.log(f"CHAT [{label}] {text}")
+
+    def on_error(message):
+        ui.log(f"WARN {message}")
+
+    client.on_sync = on_sync
+    client.on_start = on_start
+    client.on_disconnect = on_disconnect
+    client.on_chat = on_chat
+    client.on_error = on_error
+
+    async def client_task():
+        try:
+            await client.connect()
+        except Exception as e:
+            ui.log(f"WARN host client connection failed: {e}")
+
+    task = asyncio.create_task(client_task())
+
+    # 等待本地 client 连上并收到第一次 sync
+    connected_and_synced = False
+    for _ in range(200):
+        await asyncio.sleep(0.05)
+        if client.connected and received_sync:
+            connected_and_synced = True
+            break
+    if not connected_and_synced:
+        ui.log("WARN host client did not connect to local server")
+        ui.log("INFO press any key to exit")
+        await asyncio.sleep(0.5)
+        ui.stdscr.getch()
+        state["running"] = False
+        await client.close()
+        if not task.done():
+            task.cancel()
+            try:
+                await task
+            except asyncio.CancelledError:
+                pass
+        await server.stop()
+        await tunnel.stop()
+        return
+
+    ui.log("INFO host ready, waiting for opponent...")
 
     async def send_move(src, dst):
-        await server.broadcast(sync_message(game.to_fen()))
+        await client.send_move(src, dst)
 
-    await run_ui_loop(ui, game, side="r", send_move_callback=send_move, state=state)
+    async def send_chat(text):
+        await client.send_chat(text)
+
+    async def send_undo():
+        await client.send_undo()
+
+    async def send_ready():
+        await client.send_ready()
+
+    await run_ui_loop(
+        ui, game, side="r",
+        send_move_callback=send_move,
+        send_chat_callback=send_chat,
+        send_undo_callback=send_undo,
+        send_ready_callback=send_ready,
+        state=state,
+    )
     state["running"] = False
+    await client.close()
+    if not task.done():
+        task.cancel()
+        try:
+            await task
+        except asyncio.CancelledError:
+            pass
     await server.stop()
     await tunnel.stop()
 
 
 async def join_game(ui, url):
     game = Game()
+
+    state = {
+        "running": True,
+        "disconnected": False,
+        "opponent_connected": False,
+        "local_ready": False,
+        "opponent_ready": False,
+        "started": False,
+    }
+
+    client = GameClient(url, side="b")
     received_sync = False
 
-    def on_sync(fen):
+    def on_sync(fen, turn, status, undo_counts):
         nonlocal received_sync
         if fen:
             received_sync = True
-            game.sync_from_fen(fen)
+            game.sync_from_fen(fen, undo_counts)
+            if not state["opponent_connected"]:
+                state["opponent_connected"] = True
+                ui.log("INFO connected, press R when ready")
 
-    client = GameClient(url, on_sync=on_sync)
-
-    state = {"running": True, "disconnected": False}
+    def on_start():
+        state["started"] = True
+        ui.log("INFO both ready, game started")
 
     def on_disconnect():
         state["disconnected"] = True
 
+    def on_chat(text, from_side):
+        label = "红方" if from_side == "r" else "黑方"
+        ui.log(f"CHAT [{label}] {text}")
+
+    def on_error(message):
+        ui.log(f"WARN {message}")
+
+    client.on_sync = on_sync
+    client.on_start = on_start
     client.on_disconnect = on_disconnect
+    client.on_chat = on_chat
+    client.on_error = on_error
 
     async def connect_task():
         try:
@@ -87,24 +230,60 @@ async def join_game(ui, url):
     ui.log(f"INFO connecting to {url}")
 
     # 等待第一次 sync
-    for _ in range(100):
+    connected_and_synced = False
+    for _ in range(200):
         await asyncio.sleep(0.05)
-        if received_sync:
+        if client.connected and received_sync:
+            connected_and_synced = True
             break
-    if not received_sync:
-        ui.log("WARN did not receive initial board sync")
+    if not connected_and_synced:
+        ui.log("WARN failed to join game, check URL and try again")
+        ui.log("INFO press any key to exit")
+        # 给 on_error 回调一点时间把具体原因打印出来
+        await asyncio.sleep(0.5)
+        ui.stdscr.getch()
+        state["running"] = False
+        await client.close()
+        if not task.done():
+            task.cancel()
+            try:
+                await task
+            except asyncio.CancelledError:
+                pass
+        return
 
-    await run_ui_loop(ui, game, side="b", send_move_callback=client.send_move, state=state)
+    async def send_move(src, dst):
+        await client.send_move(src, dst)
+
+    async def send_chat(text):
+        await client.send_chat(text)
+
+    async def send_undo():
+        await client.send_undo()
+
+    async def send_ready():
+        await client.send_ready()
+
+    await run_ui_loop(
+        ui, game, side="b",
+        send_move_callback=send_move,
+        send_chat_callback=send_chat,
+        send_undo_callback=send_undo,
+        send_ready_callback=send_ready,
+        state=state,
+    )
     state["running"] = False
     await client.close()
-    task.cancel()
-    try:
-        await task
-    except asyncio.CancelledError:
-        pass
+    if not task.done():
+        task.cancel()
+        try:
+            await task
+        except asyncio.CancelledError:
+            pass
 
 
-async def run_ui_loop(ui, game, side, send_move_callback, state):
+async def run_ui_loop(ui, game, side, send_move_callback, send_chat_callback,
+                      send_undo_callback, send_ready_callback, state):
     loop = asyncio.get_running_loop()
     ui_input_queue = asyncio.Queue()
 
@@ -120,10 +299,10 @@ async def run_ui_loop(ui, game, side, send_move_callback, state):
                 key = ui.stdscr.getch()
                 # 忽略鼠标滚轮/未知 ESC 序列，只传递已知按键
                 if key in (curses.KEY_UP, curses.KEY_DOWN, curses.KEY_LEFT, curses.KEY_RIGHT,
-                           curses.KEY_ENTER, 10, 13, 27, ord("q")):
+                           curses.KEY_ENTER, 10, 13, 27, ord("q"), ord("c"), ord("u"), ord("r")):
                     loop.call_soon_threadsafe(ui_input_queue.put_nowait, key)
                 elif 0 <= key <= 255:
-                    # 普通 ASCII 字符（如 q、回车）
+                    # 普通 ASCII 字符
                     loop.call_soon_threadsafe(ui_input_queue.put_nowait, key)
                 # 其他 keycode（鼠标滚轮等）直接忽略
             except Exception:
@@ -132,7 +311,7 @@ async def run_ui_loop(ui, game, side, send_move_callback, state):
     threading.Thread(target=input_thread, daemon=True).start()
 
     while state["running"]:
-        ui.draw(game.board, game.turn, side, game.status)
+        ui.draw(game.board, game.turn, side, game.status, game.undo_counts)
         try:
             key = ui_input_queue.get_nowait()
         except asyncio.QueueEmpty:
@@ -155,24 +334,46 @@ async def run_ui_loop(ui, game, side, send_move_callback, state):
             ui.move_cursor(0, 1, game.board)
         elif key == 27 or key == ord("q"):
             break
-        elif key == ord("\n") or key == curses.KEY_ENTER or key == 10 or key == 13:
+        elif key == ord("c"):
+            text = ui.prompt("chat: ")
+            if text:
+                ui.log(f"CHAT [我] {text}")
+                await send_chat_callback(text)
+        elif key == ord("u"):
+            await send_undo_callback()
+        elif key == ord("r"):
+            if not state["local_ready"]:
+                state["local_ready"] = True
+                ui.log("INFO you are ready, waiting for opponent...")
+                await send_ready_callback()
+            else:
+                ui.log("INFO already ready")
+        elif key in (ord("\n"), curses.KEY_ENTER, 10, 13):
+            if not state["started"]:
+                if not state["opponent_connected"]:
+                    ui.log("WARN waiting for opponent to join")
+                elif not state["local_ready"]:
+                    ui.log("WARN press R to ready")
+                elif not state["started"]:
+                    ui.log("WARN waiting for opponent to ready")
+                continue
+
             cr, cc = ui.cursor
+            br, bc = ui._screen_to_board(cr, cc)
+
             if ui.selected is None:
-                piece = game.board.piece_at(cr, cc)
+                piece = game.board.piece_at(br, bc)
                 if piece and game.board._is_own_piece(piece) and game.turn == side:
                     ui.selected = (cr, cc)
-                    ui.set_valid_targets(_find_targets(game.board, cr, cc))
+                    # 计算合法目标并转成屏幕坐标
+                    raw_targets = _find_targets(game.board, br, bc)
+                    screen_targets = [ui._board_to_screen(tr, tc) for tr, tc in raw_targets]
+                    ui.set_valid_targets(screen_targets)
             else:
                 if (cr, cc) in ui.valid_targets:
-                    src = ui.selected
-                    dst = (cr, cc)
-                    ok = game.make_move(*src, *dst)
-                    if ok:
-                        ui.log(f"INFO move parsed src={src} dst={dst} valid=true")
-                        if send_move_callback:
-                            await send_move_callback(src, dst)
-                    else:
-                        ui.log(f"WARN move rejected src={src} dst={dst}")
+                    src = ui._screen_to_board(*ui.selected)
+                    dst = ui._screen_to_board(cr, cc)
+                    await send_move_callback(src, dst)
                 ui.clear_selection()
 
 

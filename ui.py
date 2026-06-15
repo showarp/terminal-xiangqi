@@ -1,5 +1,6 @@
 import curses
 from debug import DebugFeed
+from board import Board
 
 
 PIECE_NAMES = {
@@ -26,6 +27,7 @@ class UI:
         self.cursor = (9, 4)
         self.selected = None
         self.valid_targets = []
+        self.side = None
         curses.curs_set(0)
         self._init_colors()
 
@@ -38,27 +40,39 @@ class UI:
         curses.init_pair(4, curses.COLOR_WHITE, -1)       # 黑方棋子
         curses.init_pair(5, curses.COLOR_CYAN, -1)        # 光标/选中
         curses.init_pair(6, curses.COLOR_GREEN, -1)       # 可落子点
+        curses.init_pair(7, curses.COLOR_MAGENTA, -1)     # 系统提示
 
     def log(self, message: str):
         self.real_logs.append(message)
         if len(self.real_logs) > 100:
             self.real_logs.pop(0)
 
-    def draw(self, board, turn, side, status=""):
+    def _screen_to_board(self, sr, sc):
+        if self.side == "b":
+            return (Board.ROWS - 1 - sr, Board.COLS - 1 - sc)
+        return (sr, sc)
+
+    def _board_to_screen(self, br, bc):
+        if self.side == "b":
+            return (Board.ROWS - 1 - br, Board.COLS - 1 - bc)
+        return (br, bc)
+
+    def draw(self, board, turn, side, status="", undo_counts=None):
+        self.side = side
         self.stdscr.clear()
         height, width = self.stdscr.getmaxyx()
-        if height < 24 or width < 80:
-            self.stdscr.addstr(0, 0, "终端太小，请调整到至少 24x80")
+        if height < 26 or width < 80:
+            self.stdscr.addstr(0, 0, "终端太小，请调整到至少 26x80")
             self.stdscr.refresh()
             return
 
-        board_x = max(2, (width - BOARD_W) // 2 - 4)
-        board_y = max(2, (height - BOARD_H) // 2)
+        board_x = (width - BOARD_W) // 2
+        board_y = (height - BOARD_H) // 2
 
         self._ensure_fake_logs(height, width)
         self._draw_background(height, width, board_x, board_y)
         self._draw_board(board, board_y, board_x)
-        self._draw_header(width, board_x, turn, side, status)
+        self._draw_header(width, turn, side, status, undo_counts)
         self._draw_footer(width, height)
         self.stdscr.refresh()
 
@@ -69,39 +83,42 @@ class UI:
 
     def _draw_background(self, height, width, board_x, board_y):
         log_attr = curses.color_pair(2)
-        board_left = board_x - 1
-        board_right = board_x + BOARD_W + 1
-        board_top = board_y - 1
-        board_bottom = board_y + BOARD_H
 
         idx = 0
         for row in range(height):
-            if row < board_top or row >= board_bottom:
-                line = self.fake_logs[idx][:width]
-                idx += 1
-                self._safe_addstr(row, 0, line, log_attr)
-            else:
-                # 左侧日志
-                if board_left > 0:
-                    line = self.fake_logs[idx][:board_left]
-                    idx += 1
-                    self._safe_addstr(row, 0, line, log_attr)
-                # 右侧日志
-                if board_right < width:
-                    line = self.fake_logs[idx][:width - board_right]
-                    idx += 1
-                    self._safe_addstr(row, board_right, line, log_attr)
+            line = self.fake_logs[idx][:width]
+            idx += 1
+            self._safe_addstr(row, 0, line, log_attr)
 
     def _draw_board(self, board, top, left):
         bg_attr = curses.color_pair(2)
-        for r in range(board.ROWS):
-            row_y = top + r * 2
-            for c in range(board.COLS):
-                col_x = left + c * 4
-                piece = board.piece_at(r, c)
-                is_cursor = (r, c) == self.cursor
-                is_selected = self.selected == (r, c)
-                is_target = (r, c) in self.valid_targets
+        rows = range(board.ROWS) if self.side != "b" else range(board.ROWS - 1, -1, -1)
+        cols = range(board.COLS) if self.side != "b" else range(board.COLS - 1, -1, -1)
+
+        # 先清空整个棋盘区域背景
+        for screen_r, br in enumerate(rows):
+            row_y = top + screen_r * 2
+            for screen_c, bc in enumerate(cols):
+                col_x = left + screen_c * 4
+                self._safe_addstr(row_y, col_x, " ", bg_attr)
+                if screen_c < board.COLS - 1:
+                    self._safe_addstr(row_y, col_x + 1, " ", bg_attr)
+                    self._safe_addstr(row_y, col_x + 2, " ", bg_attr)
+                if screen_r < board.ROWS - 1:
+                    self._safe_addstr(row_y + 1, col_x, " ", bg_attr)
+                    if screen_c < board.COLS - 1:
+                        self._safe_addstr(row_y + 1, col_x + 1, " ", bg_attr)
+                        self._safe_addstr(row_y + 1, col_x + 2, " ", bg_attr)
+
+        # 再画棋盘线和棋子
+        for screen_r, br in enumerate(rows):
+            row_y = top + screen_r * 2
+            for screen_c, bc in enumerate(cols):
+                col_x = left + screen_c * 4
+                piece = board.piece_at(br, bc)
+                is_cursor = (screen_r, screen_c) == self.cursor
+                is_selected = self.selected == (screen_r, screen_c)
+                is_target = (screen_r, screen_c) in self.valid_targets
 
                 if is_cursor or is_selected:
                     attr = curses.color_pair(5) | curses.A_BOLD | curses.A_REVERSE
@@ -118,24 +135,34 @@ class UI:
 
                 self._safe_addstr(row_y, col_x, ch, attr)
 
-                if c < board.COLS - 1:
+                if screen_c < board.COLS - 1:
                     self._safe_addstr(row_y, col_x + 2, "-", bg_attr)
-                if r < board.ROWS - 1:
+                if screen_r < board.ROWS - 1:
                     self._safe_addstr(row_y + 1, col_x, "|", bg_attr)
 
-    def _draw_header(self, width, board_x, turn, side, status):
-        # 顶部一行伪装成服务启动日志，包含状态
-        header = (
+    def _draw_header(self, width, turn, side, status, undo_counts):
+        # 第一行：状态
+        undo_str = ""
+        if undo_counts:
+            undo_str = f" undo=r:{undo_counts.get('r', 0)},b:{undo_counts.get('b', 0)}"
+        status_line = (
             f"{self.feed.now_short()} [game] INFO "
-            f"side={side} turn={turn} status={status} peer=connected"
+            f"side={side} turn={turn} status={status}{undo_str}"
         )
-        self._safe_addstr(0, 0, header[:width], curses.color_pair(1))
+        self._safe_addstr(0, 0, status_line[:width], curses.color_pair(1))
+        # 第二行：快捷键提示
+        hint = "方向键/回车:走子 | R:就绪 | C:聊天 | U:悔棋 | Q:退出"
+        self._safe_addstr(1, 0, hint[:width], curses.color_pair(1) | curses.A_BOLD)
 
     def _draw_footer(self, width, height):
-        # 底部 3 行显示最近真实日志
-        for i, msg in enumerate(self.real_logs[-3:]):
+        # 底部 5 行显示最近真实日志
+        log_lines = 5
+        for i, msg in enumerate(self.real_logs[-log_lines:]):
             line = f"{self.feed.now_short()} [game] INFO {msg}"[:width]
-            self._safe_addstr(height - 3 + i, 0, line, curses.color_pair(1))
+            attr = curses.color_pair(1)
+            if msg.startswith("INFO") and ("started" in msg or "ready" in msg):
+                attr = curses.color_pair(7) | curses.A_BOLD
+            self._safe_addstr(height - log_lines + i, 0, line, attr)
 
     def _safe_addstr(self, y, x, text, attr=None):
         try:
@@ -152,6 +179,7 @@ class UI:
         self.cursor = (nr, nc)
 
     def set_valid_targets(self, targets):
+        # targets 是 screen 坐标
         self.valid_targets = targets
 
     def clear_selection(self):
@@ -169,3 +197,21 @@ class UI:
         self.stdscr.refresh()
         if wait_key:
             self.stdscr.getch()
+
+    def prompt(self, message: str, max_len: int = 80) -> str:
+        """弹出输入框，返回用户输入的字符串"""
+        height, width = self.stdscr.getmaxyx()
+        y = height // 2
+        x = 2
+        curses.echo()
+        # 清空一行
+        self._safe_addstr(y, 0, " " * width, curses.A_REVERSE)
+        self._safe_addstr(y, x, message, curses.A_BOLD | curses.A_REVERSE)
+        self.stdscr.refresh()
+        try:
+            raw = self.stdscr.getstr(y, x + len(message.encode("gbk", errors="ignore")), max_len)
+            return raw.decode("utf-8", errors="ignore").strip()
+        except Exception:
+            return ""
+        finally:
+            curses.noecho()

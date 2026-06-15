@@ -15,7 +15,8 @@ class CloudflareTunnel:
     async def start(self):
         if not self.is_available():
             raise RuntimeError("cloudflared not found in PATH")
-        cmd = ["cloudflared", "tunnel", "--url", f"ws://127.0.0.1:{self.local_port}"]
+        # cloudflared free tunnel 不支持 ws:// origin，但支持 http:// origin 上的 WebSocket upgrade
+        cmd = ["cloudflared", "tunnel", "--url", f"http://127.0.0.1:{self.local_port}"]
         self.process = await asyncio.create_subprocess_exec(
             *cmd,
             stdout=asyncio.subprocess.PIPE,

@@ -7,6 +7,7 @@ class Game:
         self.status = "playing"  # playing, red_win, black_win, draw
         self.winner = None
         self.history = []
+        self.undo_counts = {"r": 3, "b": 3}
 
     @property
     def turn(self):
@@ -37,10 +38,26 @@ class Game:
             self.status = "red_win" if current == "b" else "black_win"
             self.winner = "r" if current == "b" else "b"
 
+    def undo(self):
+        if not self.history:
+            return False
+        last = self.history.pop()
+        sr, sc = last["from"]
+        dr, dc = last["to"]
+        self.board.grid[sr][sc] = last["piece"]
+        self.board.grid[dr][dc] = last["captured"]
+        # 恢复回合到走子前的一方
+        self.board.turn = "b" if self.board.turn == "r" else "r"
+        self.status = "playing"
+        self.winner = None
+        return True
+
     def to_fen(self):
         return self.board.to_fen()
 
-    def sync_from_fen(self, fen: str):
+    def sync_from_fen(self, fen: str, undo_counts: dict = None):
         self.board = Board.from_fen(fen)
         self.status = "playing"
         self.winner = None
+        if undo_counts is not None:
+            self.undo_counts = dict(undo_counts)
